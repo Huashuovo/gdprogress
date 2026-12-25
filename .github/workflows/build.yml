@@ -3,8 +3,6 @@ name: Build Geode Mod (All Platforms)
 on:
   workflow_dispatch:
   push:
-    branches:
-      - "**"
     tags:
       - "v*"
 
@@ -46,7 +44,7 @@ jobs:
 
   build-apple:
     name: macOS + iOS
-    runs-on: macos-latest
+    runs-on: macos-15-intel
 
     steps:
       - uses: actions/checkout@v7

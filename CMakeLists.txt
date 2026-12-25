@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.25)
+project(GDProgress VERSION 0.3.1 LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_library(GDProgress SHARED src/main.cpp)
+add_subdirectory($ENV{GEODE_SDK} geode)
+setup_geode_mod(GDProgress DONT_INSTALL)
+# Work around a compiler crash in arc::Pollable on MSVC 19.44.
+if(MSVC_VERSION EQUAL 1944)
+    set_source_files_properties(src/main.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "/Od;/Ob0")
+endif()

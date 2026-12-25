@@ -12,7 +12,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-geode-mod
   cancel-in-progress: true
 
 jobs:
@@ -57,6 +57,9 @@ jobs:
           sdk: given
           combine: true
           target: MacOS
+
+      - name: Clean build and output directories before iOS
+        run: rm -rf build output
 
       - name: Build iOS
         uses: geode-sdk/build-geode-mod@main

@@ -26,7 +26,7 @@ jobs:
             os: macos-15-intel
             target: MacOS
           - name: iOS
-            os: macos-15-intel
+            os: macos-15
             target: iOS
           - name: Android32
             os: ubuntu-latest

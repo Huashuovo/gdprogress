@@ -54,6 +54,11 @@ public:
         return best;
     }
 
+    int bestNormalVariant(int id, int variant) const {
+        auto it = known.find({id, variant});
+        return it == known.end() ? -1 : it->second.normal;
+    }
+
     bool enrichStars(int id, int stars) {
         if (stars < 0) return false;
         bool found = false;
@@ -121,15 +126,31 @@ public:
         if (live) recent = key;
     }
 
-    static constexpr size_t limit = 32;
-    std::vector<Best> batch() const {
+    static constexpr size_t limit = 128;
+    bool pendingAfter(std::vector<Best> const& rows) const {
+        return dirty.size() > rows.size();
+    }
+
+    std::vector<Best> batch(size_t maxCount = limit) const {
+        size_t cap = std::clamp<size_t>(maxCount, 1, limit);
         std::vector<Best> result;
+        result.reserve(std::min(cap, dirty.size()));
         if (auto it = dirty.find(recent); it != dirty.end()) result.push_back(it->second);
-        for (auto const& [key, row] : dirty) {
-            if (result.size() >= limit) break;
-            if (key != recent) result.push_back(row);
-        }
+        auto appendBucket = [&](auto pred) {
+            for (auto it = dirty.rbegin(); it != dirty.rend() && result.size() < cap; ++it) {
+                if (it->first == recent) continue;
+                if (pred(it->second)) result.push_back(it->second);
+            }
+        };
+        // Upload newest completed Demons first, then other completions, then partial runs.
+        appendBucket([](Best const& r) { return r.normal == 100 && r.levelStars == 10; });
+        appendBucket([](Best const& r) { return r.normal == 100 && r.levelStars != 10; });
+        appendBucket([](Best const& r) { return r.normal < 100; });
         return result;
+    }
+
+    void drop(Key const& key) {
+        dirty.erase(key);
     }
 
     void ack(std::vector<Best> const& rows) {

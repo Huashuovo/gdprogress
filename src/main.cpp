@@ -6,6 +6,7 @@
 #include <Geode/utils/web.hpp>
 #include <charconv>
 #include <string>
+#include <unordered_set>
 #include "records.hpp"
 
 using namespace geode::prelude;
@@ -13,6 +14,47 @@ using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
+constexpr auto ModVersion = "0.3.2";
+
+bool parsePositiveInt(std::string_view sv, int& out) {
+    if (sv.empty()) return false;
+    int value = 0;
+    auto res = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || value <= 0) return false;
+    out = value;
+    return true;
+}
+
+bool isOnlineLevelId(int id) {
+    // Online level IDs start at 128; exclude official The Challenge (3001) and The Tower (5001..5004).
+    return id >= 128 && id != 3001 && (id < 5001 || id > 5004);
+}
+
+std::pair<int, int> countTimelyCompleted(GameStatsManager* stats) {
+    std::unordered_set<int> weeklyIds, eventIds;
+    auto recordDailyId = [&](int dailyId) {
+        if (dailyId > 200000) eventIds.insert(dailyId);
+        else if (dailyId > 100000) weeklyIds.insert(dailyId);
+    };
+    auto scanTimelyDict = [&](CCDictionary* dict) {
+        if (!dict || dict->m_eDictType != CCDictionary::kCCDictStr) return;
+        for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(dict)) {
+            int id = 0;
+            if (parsePositiveInt(key, id)) recordDailyId(id);
+        }
+    };
+    if constexpr (requires { stats->m_timelyStars; }) {
+        scanTimelyDict(stats->m_timelyStars);
+    }
+    if (stats->m_completedLevels && stats->m_completedLevels->m_eDictType == CCDictionary::kCCDictStr) {
+        for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_completedLevels)) {
+            int id = 0;
+            if (key.starts_with("dstar_") && parsePositiveInt(key.substr(6), id)) recordDailyId(id);
+            else if (key.starts_with("ddemon_") && parsePositiveInt(key.substr(7), id)) recordDailyId(id);
+        }
+    }
+    return {static_cast<int>(weeklyIds.size()), static_cast<int>(eventIds.size())};
+}
 
 // Use GameStatsManager::getStat(char const*) directly because getStatFromKey lacks an iOS binding.
 int readStat(GameStatsManager* stats, StatKey k) {
@@ -62,6 +104,7 @@ matjson::Value career() {
     auto gm = GameManager::get();
     auto stats = GameStatsManager::get();
     auto stat = [stats](StatKey k) { return readStat(stats, k); };
+    auto [weeklyDone, eventDone] = countTimelyCompleted(stats);
     return matjson::makeObject({
         {"completedOfficialLevels", stat(StatKey::CompletedOfficialLevels)},
         {"customLevels", stat(StatKey::CustomLevels)},
@@ -109,7 +152,9 @@ matjson::Value career() {
         {"streak", std::max(0, gm->m_playerStreak.value())},
         {"shipFire", std::max(0, gm->m_playerShipFire.value())},
         {"deathEffect", std::max(0, gm->m_playerDeathEffect.value())},
-        {"glow", gm->m_playerGlow ? 1 : 0}
+        {"glow", gm->m_playerGlow ? 1 : 0},
+        {"weekly", weeklyDone},
+        {"event", eventDone}
     });
 }
 
@@ -131,7 +176,8 @@ class Sync : public CCObject {
     bool busy = false, scanned = false, reportInitial = false;
     bool legacy = false, quotaReached = false;
     int probeCountdown = 0;
-    int retry = 0, delay = 2, account = 0, profileCountdown = 0;
+    int retry = 0, delay = 2, account = 0, profileCountdown = 0, consecutiveDrops = 0;
+    size_t batchLimit = Records::limit;
     std::string token, code, warning, sentProfile;
     matjson::Value currentProfile, currentCareer;
 
@@ -204,18 +250,9 @@ class Sync : public CCObject {
         scan(levels->m_dailyLevels, 1);
         scan(levels->m_gauntletLevels, -1);
 
-        auto parsePositiveInt = [](std::string_view sv, int& out) -> bool {
-            if (sv.empty()) return false;
-            int value = 0;
-            auto res = std::from_chars(sv.data(), sv.data() + sv.size(), value);
-            if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || value <= 0) return false;
-            out = value;
-            return true;
-        };
-
         // 1. Scan GameStatsManager::m_completedLevels (GS_completed):
         // Covers online (c_, star_, demon_), gauntlet (g_, gstar_, gdemon_), and historical timed (d_, e_).
-        // Online level IDs start at 128 (IDs <= 100 are official main/Tower levels).
+        // Online level IDs start at 128; official Challenge/Tower levels (3001, 5001..5004) are excluded.
         constexpr int HistoricalTimedVariant = 300000;
         auto addUnknown = [this](int id, int normal, int variant, int stars = -1, int coins = 0) {
             Best row{id, Mode::unknown, normal, -1, variant};
@@ -228,21 +265,21 @@ class Sync : public CCObject {
         if (completed->m_eDictType == CCDictionary::kCCDictStr) {
             for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(completed)) {
                 int id = 0;
-                if (key.starts_with("c_") && parsePositiveInt(key.substr(2), id)) {
+                if (key.starts_with("c_") && parsePositiveInt(key.substr(2), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, 0);
-                } else if (key.starts_with("g_") && parsePositiveInt(key.substr(2), id)) {
+                } else if (key.starts_with("g_") && parsePositiveInt(key.substr(2), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, -1);
-                } else if (key.starts_with("d_") && parsePositiveInt(key.substr(2), id) && id >= 128) {
+                } else if (key.starts_with("d_") && parsePositiveInt(key.substr(2), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, HistoricalTimedVariant);
-                } else if (key.starts_with("e_") && parsePositiveInt(key.substr(2), id) && id >= 128) {
+                } else if (key.starts_with("e_") && parsePositiveInt(key.substr(2), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, HistoricalTimedVariant);
-                } else if (key.starts_with("demon_") && parsePositiveInt(key.substr(6), id) && id >= 128) {
+                } else if (key.starts_with("demon_") && parsePositiveInt(key.substr(6), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, 0, 10);
-                } else if (key.starts_with("star_") && parsePositiveInt(key.substr(5), id) && id >= 128) {
+                } else if (key.starts_with("star_") && parsePositiveInt(key.substr(5), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, 0);
-                } else if (key.starts_with("gdemon_") && parsePositiveInt(key.substr(7), id) && id >= 128) {
+                } else if (key.starts_with("gdemon_") && parsePositiveInt(key.substr(7), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, -1, 10);
-                } else if (key.starts_with("gstar_") && parsePositiveInt(key.substr(6), id) && id >= 128) {
+                } else if (key.starts_with("gstar_") && parsePositiveInt(key.substr(6), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, -1);
                 }
             }
@@ -261,7 +298,7 @@ class Sync : public CCObject {
         if (stats->m_onlineStars && stats->m_onlineStars->m_eDictType == CCDictionary::kCCDictStr) {
             for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_onlineStars)) {
                 int id = 0;
-                if (!parsePositiveInt(key, id) || id < 128) continue;
+                if (!parsePositiveInt(key, id) || !isOnlineLevelId(id)) continue;
                 int stars = parseDictInt(value);
                 if (stars > 0 && stars <= 10) {
                     if (!records.enrichStars(id, stars)) {
@@ -276,10 +313,26 @@ class Sync : public CCObject {
         if (stats->m_onlineCurrencyScores && stats->m_onlineCurrencyScores->m_eDictType == CCDictionary::kCCDictStr) {
             for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_onlineCurrencyScores)) {
                 int id = 0;
-                if (!parsePositiveInt(key, id) || id < 128) continue;
+                if (!parsePositiveInt(key, id) || !isOnlineLevelId(id)) continue;
                 int pct = parseDictInt(value);
                 if (pct > 0 && pct <= 100 && records.bestNormal(id) < pct) {
                     addUnknown(id, pct, 0);
+                }
+            }
+        }
+
+        // 3b. Scan GameStatsManager::m_gauntletCurrencyScores (GS_18): permanent Gauntlet mana orb % (1..100).
+        // Recovers partial progress for Gauntlet levels cleared from cache.
+        if constexpr (requires { stats->m_gauntletCurrencyScores; }) {
+            auto gScores = stats->m_gauntletCurrencyScores;
+            if (gScores && gScores->m_eDictType == CCDictionary::kCCDictStr) {
+                for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(gScores)) {
+                    int id = 0;
+                    if (!parsePositiveInt(key, id) || !isOnlineLevelId(id)) continue;
+                    int pct = parseDictInt(value);
+                    if (pct > 0 && pct <= 100 && records.bestNormalVariant(id, -1) < pct) {
+                        addUnknown(id, pct, -1);
+                    }
                 }
             }
         }
@@ -291,7 +344,7 @@ class Sync : public CCObject {
                 auto u1 = key.find('_');
                 if (u1 == std::string_view::npos) continue;
                 int id = 0;
-                if (!parsePositiveInt(key.substr(0, u1), id) || id < 128) continue;
+                if (!parsePositiveInt(key.substr(0, u1), id) || !isOnlineLevelId(id)) continue;
                 auto rest = key.substr(u1 + 1);
                 auto u2 = rest.find('_');
                 int coinIdx = 0;
@@ -326,7 +379,8 @@ class Sync : public CCObject {
         matjson::Value body;
         body["accountId"] = account;
         web::WebRequest req;
-        req.timeout(asp::Duration::fromSecs(12)).certVerification(true).followRedirects(false);
+        req.timeout(asp::Duration::fromSecs(15)).certVerification(true).followRedirects(false);
+        req.header("X-GD-Progress-Version", ModVersion);
         if (pairing) {
             body["code"] = code;
         } else {
@@ -357,7 +411,10 @@ class Sync : public CCObject {
                 records.ack(batch);
                 return;
             }
-            if (!basic) body["metrics"] = std::move(metrics);
+            if (!basic) {
+                body["metrics"] = std::move(metrics);
+                body["syncing"] = records.pendingAfter(batch);
+            }
             body["levels"] = std::move(levels);
         }
         req.bodyJSON(body);
@@ -375,6 +432,7 @@ class Sync : public CCObject {
                 return;
             }
             if (res.code() == 401 || (pairing && (res.code() == 409 || res.code() == 400))) {
+                log::warn("GD Sync auth/pair rejected: HTTP {} ({})", res.code(), res.errorMessage());
                 mod->setSettingValue("enabled", false);
                 mod->setSettingValue("code", std::string());
                 (void)mod->saveData();
@@ -385,6 +443,32 @@ class Sync : public CCObject {
             auto data = res.json().unwrapOr(matjson::Value());
             auto issued = data["token"].asString().unwrapOr("");
             if (res.code() != 200 || !data["ok"].asBool().unwrapOr(false) || (pairing && !hexKey(issued, 64))) {
+                log::warn("GD Sync {} failed: HTTP {} ({}), batch={}",
+                    pairing ? "pair" : (basic ? "v1" : "v2"), res.code(), res.errorMessage(), batch.size());
+                if (!pairing && !basic && (res.code() == 413 || res.code() == 400 || res.code() == 409)) {
+                    if (batch.size() > 1) {
+                        batchLimit = std::max<size_t>(1, res.code() == 413 ? batch.size() / 2 : batch.size() / 4);
+                        retry = 1;
+                        return;
+                    }
+                    if (batch.size() == 1 && profileText.empty() && (res.code() == 400 || res.code() == 409)) {
+                        if (consecutiveDrops < 3) {
+                            auto const& r = batch[0];
+                            log::warn("GD Sync dropping rejected record id={} variant={} mode={} normal={} coinCount={} coins={}",
+                                r.id, r.variant, static_cast<int>(r.mode), r.normal, r.coinCount, r.coins);
+                            records.drop(r.key());
+                            ++consecutiveDrops;
+                            batchLimit = Records::limit;
+                            retry = 1;
+                            return;
+                        }
+                        // Multiple consecutive single-row rejects indicate a server/protocol mismatch;
+                        // restore queue and stop dropping.
+                        records.requeue();
+                        batchLimit = Records::limit;
+                        consecutiveDrops = 0;
+                    }
+                }
                 retry = delay;
                 delay = std::min(60, delay * 2);
                 if (res.code() == 400 || res.code() == 409)
@@ -392,6 +476,8 @@ class Sync : public CCObject {
                 else warnOnce("GD Sync: server unavailable, retrying");
                 return;
             }
+            batchLimit = Records::limit;
+            consecutiveDrops = 0;
             if (!basic) warning.clear();
             if (!pairing && !quotaReached && data["skipped"].asInt().unwrapOr(0) > 0) {
                 quotaReached = true;
@@ -447,8 +533,9 @@ public:
             code = currentCode;
             account = current;
             scanned = false;
-            retry = profileCountdown = 0;
+            retry = profileCountdown = consecutiveDrops = 0;
             delay = 2;
+            batchLimit = Records::limit;
             records = {};
             sentProfile.clear();
             warning.clear();
@@ -474,11 +561,14 @@ public:
         auto text = currentProfile.dump(matjson::NO_INDENTATION) + currentCareer.dump(matjson::NO_INDENTATION);
         if (legacy) {
             if (--probeCountdown <= 0) return post({}, std::move(text), true);
-            if (records.pending()) post(records.batch());
+            if (records.pending()) post(records.batch(32));
             return;
         }
         if (text == sentProfile) text.clear();
-        if (records.pending() || !text.empty()) post(records.batch(), std::move(text));
+        // When isolating a rejected batch (batchLimit < limit), send levels alone first
+        // so a single bad record can be quarantined without conflating profile validation.
+        if (batchLimit < Records::limit && records.pending()) text.clear();
+        if (records.pending() || !text.empty()) post(records.batch(batchLimit), std::move(text));
         else if (reportInitial && scanned) {
             reportInitial = false;
             if (!quotaReached) notify("GD Sync: " + std::to_string(records.size()) + " records synced", NotificationIcon::Success);

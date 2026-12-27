@@ -15,7 +15,7 @@ using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
-constexpr auto ModVersion = "0.3.4";
+constexpr auto ModVersion = "0.3.5";
 constexpr auto PlatformKey =
 #if defined(GEODE_IS_WINDOWS)
     "win";
@@ -28,6 +28,14 @@ constexpr auto PlatformKey =
 #else
     "";
 #endif
+
+std::string platformDisplayName(std::string_view key) {
+    if (key == "win") return "Windows";
+    if (key == "android") return "Android";
+    if (key == "mac") return "macOS";
+    if (key == "ios") return "iOS";
+    return "this platform";
+}
 
 bool parsePositiveInt(std::string_view sv, int& out) {
     if (sv.empty()) return false;
@@ -186,7 +194,7 @@ matjson::Value serializeBest(Best const& row) {
 
 class Sync : public CCObject {
     Records records;
-    bool busy = false, scanned = false, reportInitial = false;
+    bool busy = false, pairPromptOpen = false, scanned = false, reportInitial = false;
     bool legacy = false, quotaReached = false;
     bool updateChecked = false, updateDownloading = false;
     int updateDelay = 2;
@@ -209,6 +217,7 @@ class Sync : public CCObject {
         web::WebRequest req;
         req.timeout(asp::Duration::fromSecs(40)).certVerification(true).followRedirects(false);
         req.header("X-GD-Progress-Version", ModVersion);
+        if (PlatformKey[0] != '\0') req.header("X-GD-Progress-Platform", PlatformKey);
         auto url = std::string("https://") + Host + "/v2/mod/package";
         async::spawn(req.get(url), [this, ver = std::move(ver), expectedSha = std::move(expectedSha),
                 expectedSize](web::WebResponse res) {
@@ -267,6 +276,7 @@ class Sync : public CCObject {
         web::WebRequest req;
         req.timeout(asp::Duration::fromSecs(10)).certVerification(true).followRedirects(false);
         req.header("X-GD-Progress-Version", ModVersion);
+        if (PlatformKey[0] != '\0') req.header("X-GD-Progress-Platform", PlatformKey);
         auto url = std::string("https://") + Host + "/v2/mod/latest";
         async::spawn(req.get(url), [this](web::WebResponse res) {
             if (res.code() != 200) {
@@ -505,7 +515,7 @@ class Sync : public CCObject {
             code == mod->getSettingValue<std::string>("code");
     }
 
-    void post(std::vector<Best> batch, std::string profileText = {}, bool probe = false) {
+    void post(std::vector<Best> batch, std::string profileText = {}, bool probe = false, bool forcePair = false) {
         auto pairing = !code.empty();
         bool basic = !pairing && legacy && !probe;
         matjson::Value body;
@@ -513,8 +523,10 @@ class Sync : public CCObject {
         web::WebRequest req;
         req.timeout(asp::Duration::fromSecs(15)).certVerification(true).followRedirects(false);
         req.header("X-GD-Progress-Version", ModVersion);
+        if (PlatformKey[0] != '\0') req.header("X-GD-Progress-Platform", PlatformKey);
         if (pairing) {
             body["code"] = code;
+            if (forcePair) body["force"] = true;
         } else {
             req.header("Authorization", "Bearer " + token);
             if (!profileText.empty()) {
@@ -552,7 +564,7 @@ class Sync : public CCObject {
         req.bodyJSON(body);
         busy = true;
         auto url = std::string("https://") + Host + (pairing ? "/v1/pair" : basic ? "/v1/progress" : "/v2/progress");
-        async::spawn(req.post(url), [this, pairing, basic, probe, batch = std::move(batch),
+        async::spawn(req.post(url), [this, pairing, basic, probe, forcePair, batch = std::move(batch),
                 profileText = std::move(profileText)](web::WebResponse res) {
             busy = false;
             if (!stillCurrent()) return;
@@ -563,16 +575,84 @@ class Sync : public CCObject {
                 warnOnce("GD Sync: basic progress only until server update");
                 return;
             }
-            if (res.code() == 401 || (pairing && (res.code() == 409 || res.code() == 400))) {
+            auto data = res.json().unwrapOr(matjson::Value());
+            if (pairing && res.code() == 409) {
+                auto reason = data["reason"].asString().unwrapOr("");
+                auto cancelPair = [this, mod]() {
+                    bool alreadyPaired = hexKey(mod->getSavedValue<std::string>("token"), 64) &&
+                        Host == mod->getSavedValue<std::string>("host") &&
+                        account == mod->getSavedValue<int>("account");
+                    if (!alreadyPaired) mod->setSettingValue("enabled", false);
+                    mod->setSettingValue("code", std::string());
+                    (void)mod->saveData();
+                };
+                if (reason == "device_conflict" && !forcePair) {
+                    auto platName = platformDisplayName(data["platform"].asString().unwrapOr(PlatformKey));
+                    log::info("GD Sync pairing conflict on platform {}", platName);
+                    if (PlayLayer::get()) {
+                        cancelPair();
+                        notify("GD Sync: " + platName + " device already bound. Pair from main menu to replace.", NotificationIcon::Warning);
+                        return;
+                    }
+                    pairPromptOpen = true;
+                    createQuickPopup(
+                        "Device Already Bound",
+                        "A <cy>" + platName + "</c> device is already bound to your QQ.\n\nReplace the existing device?",
+                        "No", "Replace",
+                        [this, cancelPair](FLAlertLayer*, bool doReplace) {
+                            pairPromptOpen = false;
+                            if (!stillCurrent()) return;
+                            if (doReplace) {
+                                post({}, {}, false, true);
+                            } else {
+                                cancelPair();
+                                notify("GD Sync: pairing cancelled", NotificationIcon::Info);
+                            }
+                        }
+                    );
+                    return;
+                }
+                log::warn("GD Sync pair conflict rejected: reason={} HTTP 409", reason);
+                cancelPair();
+                if (reason == "gd_account_taken") {
+                    auto ownerHint = data["ownerHint"].asString().unwrapOr("");
+                    if (PlayLayer::get()) {
+                        notify(ownerHint.empty()
+                            ? "GD Sync: this GD account is already bound to another QQ"
+                            : "GD Sync: GD account already bound to QQ " + ownerHint,
+                            NotificationIcon::Error);
+                    } else {
+                        auto msg = ownerHint.empty()
+                            ? std::string("This GD account is already bound to another QQ.")
+                            : "This GD account is already bound to QQ <cy>" + ownerHint +
+                              "</c>.\n\nUnbind it there first before pairing here.";
+                        createQuickPopup("GD Account Conflict", msg, "OK", nullptr, nullptr);
+                    }
+                    return;
+                }
+                if (reason == "account_conflict") {
+                    if (PlayLayer::get()) {
+                        notify("GD Sync: your QQ is already bound to a different GD account", NotificationIcon::Error);
+                    } else {
+                        createQuickPopup(
+                            "GD Account Conflict",
+                            "Your QQ is already bound to a different GD account.\n\nUse <cy>gdunbind</c> to clear it before binding a new GD account.",
+                            "OK", nullptr, nullptr
+                        );
+                    }
+                    return;
+                }
+                notify("GD Sync: account conflict", NotificationIcon::Error);
+                return;
+            }
+            if (res.code() == 401 || (pairing && res.code() == 400)) {
                 log::warn("GD Sync auth/pair rejected: HTTP {} ({})", res.code(), res.errorMessage());
                 mod->setSettingValue("enabled", false);
                 mod->setSettingValue("code", std::string());
                 (void)mod->saveData();
-                notify(res.code() == 409 ? "GD Sync: account conflict" :
-                    "GD Sync stopped. Pair again with a new code.", NotificationIcon::Error);
+                notify("GD Sync stopped. Pair again with a new code.", NotificationIcon::Error);
                 return;
             }
-            auto data = res.json().unwrapOr(matjson::Value());
             auto issued = data["token"].asString().unwrapOr("");
             if (res.code() != 200 || !data["ok"].asBool().unwrapOr(false) || (pairing && !hexKey(issued, 64))) {
                 log::warn("GD Sync {} failed: HTTP {} ({}), batch={}",
@@ -658,7 +738,7 @@ public:
                 updateChecked = true;
             }
         }
-        if (busy) return;
+        if (busy || pairPromptOpen) return;
         auto currentCode = mod->getSettingValue<std::string>("code");
         bool enabled = mod->getSettingValue<bool>("enabled");
         if (!enabled && currentCode.empty()) {

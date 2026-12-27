@@ -15,7 +15,7 @@ using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
-constexpr auto ModVersion = "0.3.3";
+constexpr auto ModVersion = "0.3.4";
 constexpr auto PlatformKey =
 #if defined(GEODE_IS_WINDOWS)
     "win";
@@ -253,7 +253,7 @@ class Sync : public CCObject {
             createQuickPopup(
                 "GD Progress Sync Updated",
                 "Updated to <cg>v" + ver + "</c>!\nRestart Geometry Dash to apply the new version.",
-                "Later", "Restart",
+                "No", "Restart now",
                 [](FLAlertLayer*, bool restartNow) {
                     if (restartNow) utils::game::restart(true);
                 }
@@ -307,8 +307,8 @@ class Sync : public CCObject {
             createQuickPopup(
                 "GD Progress Sync Update",
                 "New version <cg>v" + remoteVer + "</c> is available (current: v" + std::string(ModVersion) +
-                ").\n\nDownload and install from <cy>gdsearch.huashuovo.xyz</c>?",
-                "Later", "Update",
+                ").\n\nDownload and install now?",
+                "No", "Yes",
                 [this, remoteVer, remoteSha, sizeCopy](FLAlertLayer*, bool doUpdate) {
                     if (doUpdate) downloadAndInstallUpdate(remoteVer, remoteSha, sizeCopy);
                 }

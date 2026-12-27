@@ -5,6 +5,7 @@
 #include <Geode/utils/async.hpp>
 #include <Geode/utils/web.hpp>
 #include <charconv>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include "records.hpp"
@@ -15,7 +16,7 @@ using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
-constexpr auto ModVersion = "0.3.5";
+constexpr auto ModVersion = "0.3.6";
 constexpr auto PlatformKey =
 #if defined(GEODE_IS_WINDOWS)
     "win";
@@ -99,7 +100,18 @@ bool hexKey(std::string_view s, size_t length) {
     return s.size() == length && s.find_first_not_of("0123456789abcdef") == std::string_view::npos;
 }
 
+bool inGameplay() {
+    if (PlayLayer::get()) return true;
+    if (auto gm = GameManager::get()) {
+        if constexpr (requires { gm->m_levelEditorLayer; }) {
+            if (gm->m_levelEditorLayer) return true;
+        }
+    }
+    return false;
+}
+
 void notify(std::string const& text, NotificationIcon icon = NotificationIcon::Warning) {
+    if (inGameplay()) return;
     Notification::create(text, icon, 3.f)->show();
 }
 
@@ -193,20 +205,93 @@ matjson::Value serializeBest(Best const& row) {
 }
 
 class Sync : public CCObject {
+    struct PendingUpdate {
+        std::string version;
+        std::string sha256;
+        size_t size = 0;
+    };
+
     Records records;
     bool busy = false, pairPromptOpen = false, scanned = false, reportInitial = false;
-    bool legacy = false, quotaReached = false;
+    bool legacy = false, quotaReached = false, forceProfileRefresh = false, hasProfile = false;
     bool updateChecked = false, updateDownloading = false;
     int updateDelay = 2;
     int probeCountdown = 0;
     int retry = 0, delay = 2, account = 0, profileCountdown = 0, consecutiveDrops = 0;
     size_t batchLimit = Records::limit;
     std::string token, code, warning, sentProfile;
+    std::string pendingNotice, pendingRestartVersion;
+    NotificationIcon pendingNoticeIcon = NotificationIcon::Warning;
+    std::optional<PendingUpdate> pendingUpdate;
     matjson::Value currentProfile, currentCareer;
 
+    void notifyOrDefer(std::string const& text, NotificationIcon icon = NotificationIcon::Warning) {
+        if (inGameplay()) {
+            pendingNotice = text;
+            pendingNoticeIcon = icon;
+            return;
+        }
+        notify(text, icon);
+    }
+
     void warnOnce(std::string const& text) {
+        if (inGameplay()) return;
         if (warning != text) notify(text);
         warning = text;
+    }
+
+    void showRestartPopup(std::string const& ver) {
+#ifdef GEODE_IS_IOS
+        createQuickPopup(
+            "GD Progress Sync Updated",
+            "Updated to <cg>v" + ver + "</c>!\nPlease close and reopen Geometry Dash to apply.",
+            "OK", nullptr, nullptr
+        );
+#else
+        createQuickPopup(
+            "GD Progress Sync Updated",
+            "Updated to <cg>v" + ver + "</c>!\nRestart Geometry Dash to apply the new version.",
+            "No", "Restart now",
+            [](FLAlertLayer*, bool restartNow) {
+                if (restartNow) utils::game::restart(true);
+            }
+        );
+#endif
+    }
+
+    void showUpdatePrompt(PendingUpdate upd) {
+        auto ver = std::move(upd.version);
+        auto sha = std::move(upd.sha256);
+        auto sizeCopy = upd.size;
+        createQuickPopup(
+            "GD Progress Sync Update",
+            "New version <cg>v" + ver + "</c> is available (current: v" + std::string(ModVersion) +
+            ").\n\nDownload and install now?",
+            "No", "Yes",
+            [this, ver, sha, sizeCopy](FLAlertLayer*, bool doUpdate) {
+                if (doUpdate) downloadAndInstallUpdate(ver, sha, sizeCopy);
+            }
+        );
+    }
+
+    void flushDeferredUi() {
+        if (inGameplay()) return;
+        if (!pendingNotice.empty()) {
+            auto text = std::move(pendingNotice);
+            pendingNotice.clear();
+            notify(text, pendingNoticeIcon);
+        }
+        if (!pendingRestartVersion.empty()) {
+            auto ver = std::move(pendingRestartVersion);
+            pendingRestartVersion.clear();
+            showRestartPopup(ver);
+            return;
+        }
+        if (pendingUpdate.has_value()) {
+            auto upd = std::move(*pendingUpdate);
+            pendingUpdate.reset();
+            showUpdatePrompt(std::move(upd));
+        }
     }
 
     void downloadAndInstallUpdate(std::string ver, std::string expectedSha, size_t expectedSize) {
@@ -224,50 +309,35 @@ class Sync : public CCObject {
             updateDownloading = false;
             if (res.code() != 200) {
                 log::warn("GD Sync update download failed: HTTP {} ({})", res.code(), res.errorMessage());
-                notify("GD Sync: Update failed, try again later", NotificationIcon::Warning);
+                notifyOrDefer("GD Sync: Update failed, try again later", NotificationIcon::Warning);
                 return;
             }
             auto const& bytes = res.data();
             if (bytes.size() != expectedSize || bytes.size() < 1024 ||
                 bytes[0] != 0x50 || bytes[1] != 0x4b || bytes[2] != 0x03 || bytes[3] != 0x04) {
                 log::warn("GD Sync update invalid package: size={} expected={}", bytes.size(), expectedSize);
-                notify("GD Sync: Update file invalid, cancelled", NotificationIcon::Warning);
+                notifyOrDefer("GD Sync: Update file invalid, cancelled", NotificationIcon::Warning);
                 return;
             }
             auto actualSha = sha256Hex(bytes.data(), bytes.size());
             if (actualSha != expectedSha) {
                 log::warn("GD Sync update sha256 mismatch: got={} expected={}", actualSha, expectedSha);
-                notify("GD Sync: Update checksum mismatch, cancelled", NotificationIcon::Warning);
+                notifyOrDefer("GD Sync: Update checksum mismatch, cancelled", NotificationIcon::Warning);
                 return;
             }
             auto pkgPath = Mod::get()->getPackagePath();
             auto wr = file::writeBinarySafe(pkgPath, ByteSpan(bytes.data(), bytes.size()));
             if (!wr) {
                 log::warn("GD Sync update write failed: {}", wr.unwrapErr().toString());
-                notify("GD Sync: Could not save update", NotificationIcon::Warning);
+                notifyOrDefer("GD Sync: Could not save update", NotificationIcon::Warning);
                 return;
             }
             log::info("GD Sync updated package to v{}", ver);
-            if (PlayLayer::get()) {
-                notify("GD Sync updated to v" + ver + "! Restart GD to apply.", NotificationIcon::Success);
+            if (inGameplay()) {
+                pendingRestartVersion = ver;
                 return;
             }
-#ifdef GEODE_IS_IOS
-            createQuickPopup(
-                "GD Progress Sync Updated",
-                "Updated to <cg>v" + ver + "</c>!\nPlease close and reopen Geometry Dash to apply.",
-                "OK", nullptr, nullptr
-            );
-#else
-            createQuickPopup(
-                "GD Progress Sync Updated",
-                "Updated to <cg>v" + ver + "</c>!\nRestart Geometry Dash to apply the new version.",
-                "No", "Restart now",
-                [](FLAlertLayer*, bool restartNow) {
-                    if (restartNow) utils::game::restart(true);
-                }
-            );
-#endif
+            showRestartPopup(ver);
         });
     }
 
@@ -311,18 +381,12 @@ class Sync : public CCObject {
                     return;
                 }
             }
-            if (PlayLayer::get()) return;
-
-            auto sizeCopy = static_cast<size_t>(remoteSize);
-            createQuickPopup(
-                "GD Progress Sync Update",
-                "New version <cg>v" + remoteVer + "</c> is available (current: v" + std::string(ModVersion) +
-                ").\n\nDownload and install now?",
-                "No", "Yes",
-                [this, remoteVer, remoteSha, sizeCopy](FLAlertLayer*, bool doUpdate) {
-                    if (doUpdate) downloadAndInstallUpdate(remoteVer, remoteSha, sizeCopy);
-                }
-            );
+            PendingUpdate upd{remoteVer, remoteSha, static_cast<size_t>(remoteSize)};
+            if (inGameplay()) {
+                pendingUpdate = std::move(upd);
+                return;
+            }
+            showUpdatePrompt(std::move(upd));
         });
     }
 
@@ -589,9 +653,9 @@ class Sync : public CCObject {
                 if (reason == "device_conflict" && !forcePair) {
                     auto platName = platformDisplayName(data["platform"].asString().unwrapOr(PlatformKey));
                     log::info("GD Sync pairing conflict on platform {}", platName);
-                    if (PlayLayer::get()) {
+                    if (inGameplay()) {
                         cancelPair();
-                        notify("GD Sync: " + platName + " device already bound. Pair from main menu to replace.", NotificationIcon::Warning);
+                        notifyOrDefer("GD Sync: " + platName + " device already bound. Pair from main menu to replace.", NotificationIcon::Warning);
                         return;
                     }
                     pairPromptOpen = true;
@@ -606,7 +670,7 @@ class Sync : public CCObject {
                                 post({}, {}, false, true);
                             } else {
                                 cancelPair();
-                                notify("GD Sync: pairing cancelled", NotificationIcon::Info);
+                                notifyOrDefer("GD Sync: pairing cancelled", NotificationIcon::Info);
                             }
                         }
                     );
@@ -616,8 +680,8 @@ class Sync : public CCObject {
                 cancelPair();
                 if (reason == "gd_account_taken") {
                     auto ownerHint = data["ownerHint"].asString().unwrapOr("");
-                    if (PlayLayer::get()) {
-                        notify(ownerHint.empty()
+                    if (inGameplay()) {
+                        notifyOrDefer(ownerHint.empty()
                             ? "GD Sync: this GD account is already bound to another QQ"
                             : "GD Sync: GD account already bound to QQ " + ownerHint,
                             NotificationIcon::Error);
@@ -631,8 +695,8 @@ class Sync : public CCObject {
                     return;
                 }
                 if (reason == "account_conflict") {
-                    if (PlayLayer::get()) {
-                        notify("GD Sync: your QQ is already bound to a different GD account", NotificationIcon::Error);
+                    if (inGameplay()) {
+                        notifyOrDefer("GD Sync: your QQ is already bound to a different GD account", NotificationIcon::Error);
                     } else {
                         createQuickPopup(
                             "GD Account Conflict",
@@ -642,7 +706,7 @@ class Sync : public CCObject {
                     }
                     return;
                 }
-                notify("GD Sync: account conflict", NotificationIcon::Error);
+                notifyOrDefer("GD Sync: account conflict", NotificationIcon::Error);
                 return;
             }
             if (res.code() == 401 || (pairing && res.code() == 400)) {
@@ -650,7 +714,7 @@ class Sync : public CCObject {
                 mod->setSettingValue("enabled", false);
                 mod->setSettingValue("code", std::string());
                 (void)mod->saveData();
-                notify("GD Sync stopped. Pair again with a new code.", NotificationIcon::Error);
+                notifyOrDefer("GD Sync stopped. Pair again with a new code.", NotificationIcon::Error);
                 return;
             }
             auto issued = data["token"].asString().unwrapOr("");
@@ -693,7 +757,7 @@ class Sync : public CCObject {
             if (!basic) warning.clear();
             if (!pairing && !quotaReached && data["skipped"].asInt().unwrapOr(0) > 0) {
                 quotaReached = true;
-                notify("GD Sync: limit reached, some new records skipped");
+                notifyOrDefer("GD Sync: limit reached, some new records skipped");
             }
             delay = 2;
             if (pairing) {
@@ -703,7 +767,7 @@ class Sync : public CCObject {
                 mod->setSettingValue("code", std::string());
                 mod->setSettingValue("enabled", true);
                 (void)mod->saveData();
-                notify("GD Sync paired", NotificationIcon::Success);
+                notifyOrDefer("GD Sync paired", NotificationIcon::Success);
             } else if (probe) {
                 // A v1 ACK covered only normal online bests. Replay every variant
                 // with its full metrics once this server accepts v2.
@@ -720,16 +784,21 @@ class Sync : public CCObject {
 
 public:
     static Sync* instance;
-    void onSaved(GJGameLevel* level) {
+    void onSaved(GJGameLevel* level, bool refreshProfile = false) {
         if (scanned && code.empty() && stillCurrent()) {
             remember(level, true);
-            profileCountdown = 0;
+            if (refreshProfile) {
+                profileCountdown = 0;
+                forceProfileRefresh = true;
+            }
         }
     }
 
     void tick(float) {
         auto mod = Mod::get();
-        if (!updateChecked && !PlayLayer::get()) {
+        bool playing = inGameplay();
+        if (!playing) flushDeferredUi();
+        if (!updateChecked && !playing) {
             if (updateDelay > 0) {
                 --updateDelay;
             } else if (mod->getSettingValue<bool>("autoUpdate")) {
@@ -755,6 +824,8 @@ public:
             account = current;
             scanned = false;
             retry = profileCountdown = consecutiveDrops = 0;
+            forceProfileRefresh = false;
+            hasProfile = false;
             delay = 2;
             batchLimit = Records::limit;
             records = {};
@@ -773,11 +844,14 @@ public:
             return warnOnce("GD Sync: pair this account first");
 
         if (!scanned) snapshot();
-        if (auto play = PlayLayer::get()) remember(play->m_level, true);
-        if (profileCountdown-- <= 0) {
+        // Avoid polling PlayLayer or refreshing attempts/jumps every few seconds during active runs;
+        // savePercentage, levelComplete, and onQuit already push meaningful updates immediately.
+        if (!hasProfile || forceProfileRefresh || (!playing && profileCountdown-- <= 0)) {
             currentProfile = profile();
             currentCareer = career();
             profileCountdown = 9;
+            forceProfileRefresh = false;
+            hasProfile = true;
         }
         auto text = currentProfile.dump(matjson::NO_INDENTATION) + currentCareer.dump(matjson::NO_INDENTATION);
         if (legacy) {
@@ -790,7 +864,7 @@ public:
         // so a single bad record can be quarantined without conflating profile validation.
         if (batchLimit < Records::limit && records.pending()) text.clear();
         if (records.pending() || !text.empty()) post(records.batch(batchLimit), std::move(text));
-        else if (reportInitial && scanned) {
+        else if (reportInitial && scanned && !playing) {
             reportInitial = false;
             if (!quotaReached) notify("GD Sync: " + std::to_string(records.size()) + " records synced", NotificationIcon::Success);
         }
@@ -816,7 +890,7 @@ class $modify(ProgressMenu, MenuLayer) {
 class $modify(ProgressLevel, GJGameLevel) {
     void savePercentage(int percent, bool practice, int clicks, int attempts, bool valid) {
         GJGameLevel::savePercentage(percent, practice, clicks, attempts, valid);
-        if (Sync::instance) Sync::instance->onSaved(this);
+        if (Sync::instance) Sync::instance->onSaved(this, false);
     }
 };
 
@@ -825,12 +899,12 @@ class $modify(ProgressPlay, PlayLayer) {
         // GD commits playtime inside onQuit. Keep only the level alive across it.
         Ref<GJGameLevel> level = m_level;
         PlayLayer::onQuit();
-        if (Sync::instance) Sync::instance->onSaved(level.data());
+        if (Sync::instance) Sync::instance->onSaved(level.data(), true);
     }
 
     void levelComplete() {
         Ref<GJGameLevel> level = m_level;
         PlayLayer::levelComplete();
-        if (Sync::instance) Sync::instance->onSaved(level.data());
+        if (Sync::instance) Sync::instance->onSaved(level.data(), true);
     }
 };

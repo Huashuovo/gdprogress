@@ -8,13 +8,26 @@
 #include <string>
 #include <unordered_set>
 #include "records.hpp"
+#include "sha256.hpp"
 
 using namespace geode::prelude;
 using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
-constexpr auto ModVersion = "0.3.2";
+constexpr auto ModVersion = "0.3.3";
+constexpr auto PlatformKey =
+#if defined(GEODE_IS_WINDOWS)
+    "win";
+#elif defined(GEODE_IS_ANDROID)
+    "android";
+#elif defined(GEODE_IS_MACOS)
+    "mac";
+#elif defined(GEODE_IS_IOS)
+    "ios";
+#else
+    "";
+#endif
 
 bool parsePositiveInt(std::string_view sv, int& out) {
     if (sv.empty()) return false;
@@ -175,6 +188,8 @@ class Sync : public CCObject {
     Records records;
     bool busy = false, scanned = false, reportInitial = false;
     bool legacy = false, quotaReached = false;
+    bool updateChecked = false, updateDownloading = false;
+    int updateDelay = 2;
     int probeCountdown = 0;
     int retry = 0, delay = 2, account = 0, profileCountdown = 0, consecutiveDrops = 0;
     size_t batchLimit = Records::limit;
@@ -186,18 +201,135 @@ class Sync : public CCObject {
         warning = text;
     }
 
+    void downloadAndInstallUpdate(std::string ver, std::string expectedSha, size_t expectedSize) {
+        if (updateDownloading) return;
+        updateDownloading = true;
+        notify("GD Sync: Downloading v" + ver + "...", NotificationIcon::Info);
+
+        web::WebRequest req;
+        req.timeout(asp::Duration::fromSecs(40)).certVerification(true).followRedirects(false);
+        req.header("X-GD-Progress-Version", ModVersion);
+        auto url = std::string("https://") + Host + "/v2/mod/package";
+        async::spawn(req.get(url), [this, ver = std::move(ver), expectedSha = std::move(expectedSha),
+                expectedSize](web::WebResponse res) {
+            updateDownloading = false;
+            if (res.code() != 200) {
+                log::warn("GD Sync update download failed: HTTP {} ({})", res.code(), res.errorMessage());
+                notify("GD Sync: Update failed, try again later", NotificationIcon::Warning);
+                return;
+            }
+            auto const& bytes = res.data();
+            if (bytes.size() != expectedSize || bytes.size() < 1024 ||
+                bytes[0] != 0x50 || bytes[1] != 0x4b || bytes[2] != 0x03 || bytes[3] != 0x04) {
+                log::warn("GD Sync update invalid package: size={} expected={}", bytes.size(), expectedSize);
+                notify("GD Sync: Update file invalid, cancelled", NotificationIcon::Warning);
+                return;
+            }
+            auto actualSha = sha256Hex(bytes.data(), bytes.size());
+            if (actualSha != expectedSha) {
+                log::warn("GD Sync update sha256 mismatch: got={} expected={}", actualSha, expectedSha);
+                notify("GD Sync: Update checksum mismatch, cancelled", NotificationIcon::Warning);
+                return;
+            }
+            auto pkgPath = Mod::get()->getPackagePath();
+            auto wr = file::writeBinarySafe(pkgPath, ByteSpan(bytes.data(), bytes.size()));
+            if (!wr) {
+                log::warn("GD Sync update write failed: {}", wr.unwrapErr().toString());
+                notify("GD Sync: Could not save update", NotificationIcon::Warning);
+                return;
+            }
+            log::info("GD Sync updated package to v{}", ver);
+            if (PlayLayer::get()) {
+                notify("GD Sync updated to v" + ver + "! Restart GD to apply.", NotificationIcon::Success);
+                return;
+            }
+#ifdef GEODE_IS_IOS
+            createQuickPopup(
+                "GD Progress Sync Updated",
+                "Updated to <cg>v" + ver + "</c>!\nPlease close and reopen Geometry Dash to apply.",
+                "OK", nullptr, nullptr
+            );
+#else
+            createQuickPopup(
+                "GD Progress Sync Updated",
+                "Updated to <cg>v" + ver + "</c>!\nRestart Geometry Dash to apply the new version.",
+                "Later", "Restart",
+                [](FLAlertLayer*, bool restartNow) {
+                    if (restartNow) utils::game::restart(true);
+                }
+            );
+#endif
+        });
+    }
+
+    void checkForUpdates() {
+        updateChecked = true;
+        web::WebRequest req;
+        req.timeout(asp::Duration::fromSecs(10)).certVerification(true).followRedirects(false);
+        req.header("X-GD-Progress-Version", ModVersion);
+        auto url = std::string("https://") + Host + "/v2/mod/latest";
+        async::spawn(req.get(url), [this](web::WebResponse res) {
+            if (res.code() != 200) {
+                if (res.code() != 404) {
+                    log::debug("GD Sync update check skipped: HTTP {} ({})", res.code(), res.errorMessage());
+                }
+                return;
+            }
+            auto data = res.json().unwrapOr(matjson::Value());
+            if (!data["ok"].asBool().unwrapOr(false)) return;
+            if (data["id"].asString().unwrapOr("") != "huashu.gdprogress") return;
+            auto remoteVer = data["version"].asString().unwrapOr("");
+            auto remoteGeode = data["geode"].asString().unwrapOr("");
+            auto remoteSha = data["sha256"].asString().unwrapOr("");
+            auto remoteSize = data["size"].asInt().unwrapOr(0);
+            if (!isNewerVersion(remoteVer, ModVersion)) return;
+            if (!hexKey(remoteSha, 64) || remoteSize < 1024 || remoteSize > 16 * 1024 * 1024) return;
+
+            auto curGeode = Loader::get()->getVersion();
+            if (!isGeodeCompatible(remoteGeode,
+                    static_cast<int>(curGeode.getMajor()),
+                    static_cast<int>(curGeode.getMinor()),
+                    static_cast<int>(curGeode.getPatch()))) {
+                log::info("GD Sync v{} requires Geode {}, skipping auto-update", remoteVer, remoteGeode);
+                return;
+            }
+            if (PlatformKey[0] != '\0') {
+                auto targetGd = data["gd"][PlatformKey].asString().unwrapOr("");
+                auto curGd = Loader::get()->getGameVersion();
+                if (!targetGd.empty() && !curGd.empty() && targetGd != curGd) {
+                    log::info("GD Sync v{} targets GD {} (current {}), skipping auto-update", remoteVer, targetGd, curGd);
+                    return;
+                }
+            }
+            if (PlayLayer::get()) return;
+
+            auto sizeCopy = static_cast<size_t>(remoteSize);
+            createQuickPopup(
+                "GD Progress Sync Update",
+                "New version <cg>v" + remoteVer + "</c> is available (current: v" + std::string(ModVersion) +
+                ").\n\nDownload and install from <cy>gdsearch.huashuovo.xyz</c>?",
+                "Later", "Update",
+                [this, remoteVer, remoteSha, sizeCopy](FLAlertLayer*, bool doUpdate) {
+                    if (doUpdate) downloadAndInstallUpdate(remoteVer, remoteSha, sizeCopy);
+                }
+            );
+        });
+    }
+
     void remember(GJGameLevel* level, bool live, int fallback = 0) {
-        if (!level || level->m_levelType == GJLevelType::Editor ||
-            level->m_levelType == GJLevelType::Main) return;
+        // Do not reject GJLevelType::Main/Default here: GD strips k21 (m_levelType) on minimized GLM_03
+        // saves (k35=true), causing online levels to default to Main/Default on load. Online ID filtering
+        // excludes all official Main/Challenge/Tower levels cleanly without losing stripped Saved Levels.
+        if (!level || level->m_levelType == GJLevelType::Editor) return;
+        int id = level->m_levelID.value();
+        if (!isOnlineLevelId(id)) return;
         int timed = level->m_dailyID.value();
         if (timed < 0 || timed >= 300000 || (fallback == 1 && timed == 0)) return;
         bool gauntlet = level->m_gauntletLevel || gauntletUnlocked(level) || fallback == -1;
-        if (!gauntlet && !timed && fallback != 0 && level->m_levelType != GJLevelType::Saved) return;
-        int id = level->m_levelID.value();
         int normal = std::clamp(level->m_normalPercent.value(), 0, 100);
         int practice = std::clamp(level->m_practicePercent, 0, 100);
-        if (id <= 0 || (level->m_attempts.value() <= 0 && normal <= 0 && practice <= 0 &&
-            level->m_practiceAttempts <= 0 && level->m_completions <= 0 && level->m_bestTime <= 0)) return;
+        if (level->m_attempts.value() <= 0 && normal <= 0 && practice <= 0 &&
+            level->m_practiceAttempts <= 0 && level->m_completions <= 0 && level->m_bestTime <= 0) return;
 
         bool plat = level->isPlatformer();
         Best row{id, plat ? Mode::platformer : Mode::classic,
@@ -274,11 +406,13 @@ class Sync : public CCObject {
                 } else if (key.starts_with("e_") && parsePositiveInt(key.substr(2), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, HistoricalTimedVariant);
                 } else if (key.starts_with("demon_") && parsePositiveInt(key.substr(6), id) && isOnlineLevelId(id)) {
-                    addUnknown(id, 100, 0, 10);
+                    // Note: GD writes demon_<id>=1 for ALL rated completed levels (2..10 stars), not only Demons!
+                    // Keep levelStars=-1 here so m_onlineStars (GS_9) fills the exact star count below.
+                    addUnknown(id, 100, 0);
                 } else if (key.starts_with("star_") && parsePositiveInt(key.substr(5), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, 0);
                 } else if (key.starts_with("gdemon_") && parsePositiveInt(key.substr(7), id) && isOnlineLevelId(id)) {
-                    addUnknown(id, 100, -1, 10);
+                    addUnknown(id, 100, -1);
                 } else if (key.starts_with("gstar_") && parsePositiveInt(key.substr(6), id) && isOnlineLevelId(id)) {
                     addUnknown(id, 100, -1);
                 }
@@ -292,23 +426,7 @@ class Sync : public CCObject {
             return -1;
         };
 
-        // 2. Scan GameStatsManager::m_onlineStars (GS_9): permanent star/moon award record per online level ID.
-        // Enriches existing copies with exact star counts without creating duplicate variant=0 rows;
-        // falls back to variant=0 completion if no copy was recorded yet.
-        if (stats->m_onlineStars && stats->m_onlineStars->m_eDictType == CCDictionary::kCCDictStr) {
-            for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_onlineStars)) {
-                int id = 0;
-                if (!parsePositiveInt(key, id) || !isOnlineLevelId(id)) continue;
-                int stars = parseDictInt(value);
-                if (stars > 0 && stars <= 10) {
-                    if (!records.enrichStars(id, stars)) {
-                        addUnknown(id, 100, 0, stars);
-                    }
-                }
-            }
-        }
-
-        // 3. Scan GameStatsManager::m_onlineCurrencyScores (GS_7): permanent 2.1+ mana orb % (1..100).
+        // 2. Scan GameStatsManager::m_onlineCurrencyScores (GS_7): permanent 2.1+ mana orb % (1..100).
         // Recovers partial & 100% progress for levels deleted from Saved Levels without duplicating Gauntlet/Timed 100% rows.
         if (stats->m_onlineCurrencyScores && stats->m_onlineCurrencyScores->m_eDictType == CCDictionary::kCCDictStr) {
             for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_onlineCurrencyScores)) {
@@ -321,7 +439,7 @@ class Sync : public CCObject {
             }
         }
 
-        // 3b. Scan GameStatsManager::m_gauntletCurrencyScores (GS_18): permanent Gauntlet mana orb % (1..100).
+        // 2b. Scan GameStatsManager::m_gauntletCurrencyScores (GS_18): permanent Gauntlet mana orb % (1..100).
         // Recovers partial progress for Gauntlet levels cleared from cache.
         if constexpr (requires { stats->m_gauntletCurrencyScores; }) {
             auto gScores = stats->m_gauntletCurrencyScores;
@@ -337,7 +455,7 @@ class Sync : public CCObject {
             }
         }
 
-        // 4. Scan GameStatsManager::m_verifiedUserCoins (GS_3): "<levelId>_<coinIndex>[_g|_<dailyId>]"
+        // 3. Scan GameStatsManager::m_verifiedUserCoins (GS_3): "<levelId>_<coinIndex>[_g|_<dailyId>]"
         // Recovers earned user coins even for levels cleared from Saved Levels.
         if (stats->m_verifiedUserCoins && stats->m_verifiedUserCoins->m_eDictType == CCDictionary::kCCDictStr) {
             for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_verifiedUserCoins)) {
@@ -359,6 +477,20 @@ class Sync : public CCObject {
                 }
                 // User coins are only awarded upon 100% completion of that copy.
                 addUnknown(id, 100, variant, -1, mask);
+            }
+        }
+
+        // 4. Scan GameStatsManager::m_onlineStars (GS_9): star/moon value cache per online level ID.
+        // IMPORTANT: GD writes GS_9 as soon as ANY mana orb (even 1%) is earned, NOT only on 100% completion!
+        // Therefore GS_9 must ONLY enrich star counts on already-known records and NEVER create 100% completions.
+        if (stats->m_onlineStars && stats->m_onlineStars->m_eDictType == CCDictionary::kCCDictStr) {
+            for (auto [key, value] : CCDictionaryExt<std::string_view, CCObject>(stats->m_onlineStars)) {
+                int id = 0;
+                if (!parsePositiveInt(key, id) || !isOnlineLevelId(id)) continue;
+                int stars = parseDictInt(value);
+                if (stars > 0 && stars <= 10) {
+                    records.enrichStars(id, stars);
+                }
             }
         }
 
@@ -516,8 +648,17 @@ public:
     }
 
     void tick(float) {
-        if (busy) return;
         auto mod = Mod::get();
+        if (!updateChecked && !PlayLayer::get()) {
+            if (updateDelay > 0) {
+                --updateDelay;
+            } else if (mod->getSettingValue<bool>("autoUpdate")) {
+                checkForUpdates();
+            } else {
+                updateChecked = true;
+            }
+        }
+        if (busy) return;
         auto currentCode = mod->getSettingValue<std::string>("code");
         bool enabled = mod->getSettingValue<bool>("enabled");
         if (!enabled && currentCode.empty()) {

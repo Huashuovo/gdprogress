@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include "ed25519.hpp"
 #include "records.hpp"
 #include "sha256.hpp"
 
@@ -16,7 +17,31 @@ using namespace progress;
 
 namespace {
 constexpr auto Host = "gdsearch.huashuovo.xyz";
-constexpr auto ModVersion = "0.3.6";
+constexpr auto ModVersion = "0.3.7";
+// Hardcoded offline Ed25519 public key for verifying auto-update packages.
+constexpr std::array<uint8_t, 32> UpdatePublicKey = {
+    0xe1, 0x25, 0xfb, 0x71, 0x19, 0x13, 0x75, 0x08,
+    0x86, 0xbb, 0x2e, 0x5c, 0xc8, 0xc2, 0xa4, 0x60,
+    0x80, 0xdc, 0x13, 0xfc, 0x0d, 0x24, 0x47, 0xc4,
+    0x12, 0xbf, 0xfd, 0xf2, 0xea, 0x96, 0x8d, 0x13
+};
+
+bool verifyUpdateSignature(
+    std::string_view ver,
+    std::string_view geodeVer,
+    std::string_view shaHex,
+    std::string_view sigHex
+) {
+    std::array<uint8_t, 64> sig{};
+    if (!hexToBytes(sigHex, sig.data(), sig.size())) return false;
+    auto payload = buildUpdateSignPayload("huashu.gdprogress", ver, geodeVer, shaHex);
+    return ed25519Verify(
+        UpdatePublicKey,
+        reinterpret_cast<uint8_t const*>(payload.data()),
+        payload.size(),
+        sig
+    );
+}
 constexpr auto PlatformKey =
 #if defined(GEODE_IS_WINDOWS)
     "win";
@@ -207,7 +232,9 @@ matjson::Value serializeBest(Best const& row) {
 class Sync : public CCObject {
     struct PendingUpdate {
         std::string version;
+        std::string geode;
         std::string sha256;
+        std::string signature;
         size_t size = 0;
     };
 
@@ -261,15 +288,17 @@ class Sync : public CCObject {
 
     void showUpdatePrompt(PendingUpdate upd) {
         auto ver = std::move(upd.version);
+        auto geodeVer = std::move(upd.geode);
         auto sha = std::move(upd.sha256);
+        auto sig = std::move(upd.signature);
         auto sizeCopy = upd.size;
         createQuickPopup(
             "GD Progress Sync Update",
             "New version <cg>v" + ver + "</c> is available (current: v" + std::string(ModVersion) +
             ").\n\nDownload and install now?",
             "No", "Yes",
-            [this, ver, sha, sizeCopy](FLAlertLayer*, bool doUpdate) {
-                if (doUpdate) downloadAndInstallUpdate(ver, sha, sizeCopy);
+            [this, ver, geodeVer, sha, sig, sizeCopy](FLAlertLayer*, bool doUpdate) {
+                if (doUpdate) downloadAndInstallUpdate(ver, geodeVer, sha, sig, sizeCopy);
             }
         );
     }
@@ -294,7 +323,13 @@ class Sync : public CCObject {
         }
     }
 
-    void downloadAndInstallUpdate(std::string ver, std::string expectedSha, size_t expectedSize) {
+    void downloadAndInstallUpdate(
+        std::string ver,
+        std::string geodeVer,
+        std::string expectedSha,
+        std::string expectedSig,
+        size_t expectedSize
+    ) {
         if (updateDownloading) return;
         updateDownloading = true;
         notify("GD Sync: Downloading v" + ver + "...", NotificationIcon::Info);
@@ -304,7 +339,8 @@ class Sync : public CCObject {
         req.header("X-GD-Progress-Version", ModVersion);
         if (PlatformKey[0] != '\0') req.header("X-GD-Progress-Platform", PlatformKey);
         auto url = std::string("https://") + Host + "/v2/mod/package";
-        async::spawn(req.get(url), [this, ver = std::move(ver), expectedSha = std::move(expectedSha),
+        async::spawn(req.get(url), [this, ver = std::move(ver), geodeVer = std::move(geodeVer),
+                expectedSha = std::move(expectedSha), expectedSig = std::move(expectedSig),
                 expectedSize](web::WebResponse res) {
             updateDownloading = false;
             if (res.code() != 200) {
@@ -325,6 +361,11 @@ class Sync : public CCObject {
                 notifyOrDefer("GD Sync: Update checksum mismatch, cancelled", NotificationIcon::Warning);
                 return;
             }
+            if (!verifyUpdateSignature(ver, geodeVer, actualSha, expectedSig)) {
+                log::warn("GD Sync update v{} rejected: Ed25519 signature verification failed", ver);
+                notifyOrDefer("GD Sync: Update signature invalid, cancelled", NotificationIcon::Warning);
+                return;
+            }
             auto pkgPath = Mod::get()->getPackagePath();
             auto wr = file::writeBinarySafe(pkgPath, ByteSpan(bytes.data(), bytes.size()));
             if (!wr) {
@@ -332,7 +373,7 @@ class Sync : public CCObject {
                 notifyOrDefer("GD Sync: Could not save update", NotificationIcon::Warning);
                 return;
             }
-            log::info("GD Sync updated package to v{}", ver);
+            log::info("GD Sync updated package to v{} (signature verified)", ver);
             if (inGameplay()) {
                 pendingRestartVersion = ver;
                 return;
@@ -361,9 +402,18 @@ class Sync : public CCObject {
             auto remoteVer = data["version"].asString().unwrapOr("");
             auto remoteGeode = data["geode"].asString().unwrapOr("");
             auto remoteSha = data["sha256"].asString().unwrapOr("");
+            auto remoteSig = data["signature"].asString().unwrapOr("");
             auto remoteSize = data["size"].asInt().unwrapOr(0);
             if (!isNewerVersion(remoteVer, ModVersion)) return;
-            if (!hexKey(remoteSha, 64) || remoteSize < 1024 || remoteSize > 16 * 1024 * 1024) return;
+            if (!hexKey(remoteSha, 64) || !hexKey(remoteSig, 128) ||
+                remoteSize < 1024 || remoteSize > 16 * 1024 * 1024) {
+                log::warn("GD Sync update v{} skipped: missing or malformed hash/signature", remoteVer);
+                return;
+            }
+            if (!verifyUpdateSignature(remoteVer, remoteGeode, remoteSha, remoteSig)) {
+                log::warn("GD Sync update v{} rejected: invalid Ed25519 signature", remoteVer);
+                return;
+            }
 
             auto curGeode = Loader::get()->getVersion();
             if (!isGeodeCompatible(remoteGeode,
@@ -381,7 +431,7 @@ class Sync : public CCObject {
                     return;
                 }
             }
-            PendingUpdate upd{remoteVer, remoteSha, static_cast<size_t>(remoteSize)};
+            PendingUpdate upd{remoteVer, remoteGeode, remoteSha, remoteSig, static_cast<size_t>(remoteSize)};
             if (inGameplay()) {
                 pendingUpdate = std::move(upd);
                 return;
